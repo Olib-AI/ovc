@@ -110,7 +110,7 @@ fn finish_import(
                 stats.blobs_imported += 1;
             }
             GitObject::Tree(entries) => {
-                let ovc_tree = convert_tree(entries, &oid_map);
+                let ovc_tree = convert_tree(entries, &oid_map)?;
                 let ovc_obj = Object::Tree(ovc_tree);
                 let ovc_id = repo.insert_object(&ovc_obj)?;
                 oid_map.insert(sha1, ovc_id);
@@ -390,9 +390,10 @@ fn topo_sort_trees(trees: &mut Vec<(String, GitObject)>) {
 }
 
 /// Converts git tree entries to an OVC `Tree`.
-fn convert_tree(entries: &[GitTreeEntry], oid_map: &OidMap) -> Tree {
+fn convert_tree(entries: &[GitTreeEntry], oid_map: &OidMap) -> GitResult<Tree> {
     let mut ovc_entries = Vec::with_capacity(entries.len());
     for entry in entries {
+        crate::export::validate_tree_entry_name(&entry.name)?;
         let git_sha1 = hex::encode(entry.sha1);
         let ovc_id = oid_map
             .get_ovc(&git_sha1)
@@ -412,7 +413,7 @@ fn convert_tree(entries: &[GitTreeEntry], oid_map: &OidMap) -> Tree {
         entries: ovc_entries,
     };
     tree.canonicalize();
-    tree
+    Ok(tree)
 }
 
 /// Converts a git commit to an OVC `Commit`.

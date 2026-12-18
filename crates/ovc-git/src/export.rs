@@ -4,7 +4,7 @@
 //! objects, sets up refs, and optionally checks out the working directory.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path};
 
 use ovc_core::id::ObjectId;
 use ovc_core::keys::OvcKeyPair;
@@ -12,7 +12,7 @@ use ovc_core::object::{FileMode, Object, ObjectType, TreeEntry};
 use ovc_core::refs::RefTarget;
 use ovc_core::repository::Repository;
 
-use crate::error::GitResult;
+use crate::error::{GitError, GitResult};
 use crate::git_objects::{GitCommit, GitTag, format_git_identity};
 use crate::git_refs;
 use crate::oid_map::OidMap;
@@ -369,6 +369,35 @@ fn checkout_head(repo: &Repository, output_dir: &Path) -> GitResult<()> {
     Ok(())
 }
 
+/// Validates that a tree entry name is a single normal UTF-8 path component
+/// and cannot escape the checkout directory or target `.git`.
+pub(crate) fn validate_tree_entry_name(raw_name: &[u8]) -> GitResult<&str> {
+    let name = std::str::from_utf8(raw_name).map_err(|err| {
+        GitError::CorruptObject(format!("tree entry name is not valid UTF-8: {err}"))
+    })?;
+
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.eq_ignore_ascii_case(".git")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(GitError::CorruptObject(format!(
+            "unsafe tree entry name: {name:?}"
+        )));
+    }
+
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(name),
+        _ => Err(GitError::CorruptObject(format!(
+            "unsafe tree entry name: {name:?}"
+        ))),
+    }
+}
+
 /// Recursively writes a tree's files to disk.
 fn checkout_tree(repo: &Repository, tree_oid: &ObjectId, dir: &Path) -> GitResult<()> {
     let Some(Object::Tree(tree)) = repo.get_object(tree_oid)? else {
@@ -376,8 +405,14 @@ fn checkout_tree(repo: &Repository, tree_oid: &ObjectId, dir: &Path) -> GitResul
     };
 
     for entry in &tree.entries {
-        let name = String::from_utf8_lossy(&entry.name);
-        let path = dir.join(name.as_ref());
+        let name = validate_tree_entry_name(&entry.name)?;
+        let path = dir.join(name);
+
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(GitError::CorruptObject(format!(
+                "refusing to write through existing symlink: {name:?}"
+            )));
+        }
 
         match entry.mode {
             FileMode::Directory => {
@@ -495,5 +530,162 @@ mod tests {
         let export_git_dir = export_dir.join(".git");
         let exported_refs = git_refs::read_git_refs(&export_git_dir).unwrap();
         assert!(exported_refs.contains_key("refs/heads/main"));
+    }
+
+    #[test]
+    fn validate_tree_entry_name_rejects_unsafe_names() {
+        for valid in ["hello.txt", ".gitignore", "foo..bar"] {
+            assert_eq!(validate_tree_entry_name(valid.as_bytes()).unwrap(), valid);
+        }
+
+        let invalid: &[&[u8]] = &[
+            b"",
+            b".",
+            b"..",
+            b"../escape.txt",
+            b"sub/file.txt",
+            b"sub\\file.txt",
+            b"/etc/passwd",
+            b".git",
+            b".GIT",
+            b"a\0b",
+            &[0xff],
+        ];
+        for name in invalid {
+            assert!(
+                matches!(
+                    validate_tree_entry_name(name),
+                    Err(GitError::CorruptObject(_))
+                ),
+                "expected CorruptObject for {name:?}"
+            );
+        }
+    }
+
+    fn commit_tree_and_save(repo: &mut Repository, tree: ovc_core::object::Tree) {
+        let tree_oid = repo.insert_object(&Object::Tree(tree)).unwrap();
+        let identity = ovc_core::object::Identity {
+            name: "Test".into(),
+            email: "test@example.com".into(),
+            timestamp: 1_700_000_000,
+            tz_offset_minutes: 0,
+        };
+        let commit = ovc_core::object::Commit {
+            tree: tree_oid,
+            parents: vec![],
+            author: identity.clone(),
+            committer: identity.clone(),
+            message: "test commit".into(),
+            signature: None,
+            sequence: 0,
+        };
+        let commit_oid = repo.insert_object(&Object::Commit(commit)).unwrap();
+        repo.ref_store_mut()
+            .set_branch("main", commit_oid, &identity, "init")
+            .unwrap();
+        repo.ref_store_mut()
+            .set_head(RefTarget::Symbolic("refs/heads/main".into()));
+        repo.save().unwrap();
+    }
+
+    #[test]
+    fn export_rejects_path_traversal_tree_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let ovc_path = dir.path().join("traversal.ovc");
+        let mut repo = Repository::init(&ovc_path, b"pw").unwrap();
+        let blob_oid = repo
+            .insert_object(&Object::Blob(b"should not escape\n".to_vec()))
+            .unwrap();
+        let tree = ovc_core::object::Tree {
+            entries: vec![TreeEntry {
+                mode: FileMode::Regular,
+                name: b"../escaped.txt".to_vec(),
+                oid: blob_oid,
+            }],
+        };
+        commit_tree_and_save(&mut repo, tree);
+
+        let export_dir = dir.path().join("exported");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let err = export_to_git(&ovc_path, &export_dir, b"pw").err().unwrap();
+        assert!(matches!(err, GitError::CorruptObject(_)));
+        assert!(!dir.path().join("escaped.txt").exists());
+    }
+
+    #[test]
+    fn import_rejects_path_traversal_tree_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_root = dir.path().join("git-repo");
+        let git_dir = git_root.join(".git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+
+        let blob_sha1 =
+            write_git::write_git_loose_object(&git_dir, "blob", b"should not escape\n").unwrap();
+        let blob_bytes = hex::decode(&blob_sha1).unwrap();
+        let tree_data = write_git::serialize_git_tree(&[(
+            0o100_644,
+            &blob_bytes,
+            b"../escaped.txt".as_slice(),
+        )]);
+        let tree_sha1 = write_git::write_git_loose_object(&git_dir, "tree", &tree_data).unwrap();
+
+        let gc = GitCommit {
+            tree: tree_sha1,
+            parents: vec![],
+            author: "Test <test@example.com> 1700000000 +0000".into(),
+            committer: "Test <test@example.com> 1700000000 +0000".into(),
+            message: "Unsafe entry commit".into(),
+        };
+        let commit_data = write_git::serialize_git_commit(&gc);
+        let commit_sha1 =
+            write_git::write_git_loose_object(&git_dir, "commit", &commit_data).unwrap();
+
+        let mut refs = BTreeMap::new();
+        refs.insert("refs/heads/main".to_owned(), commit_sha1);
+        git_refs::write_git_refs(&git_dir, &refs, "refs/heads/main").unwrap();
+
+        let ovc_path = dir.path().join("test.ovc");
+        let err = import::import_git_repo(&git_root, &ovc_path, b"pw")
+            .err()
+            .unwrap();
+        assert!(matches!(err, GitError::CorruptObject(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_refuses_symlink_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let ovc_path = dir.path().join("symlink.ovc");
+        let mut repo = Repository::init(&ovc_path, b"pw").unwrap();
+        let blob_oid = repo
+            .insert_object(&Object::Blob(b"should not escape\n".to_vec()))
+            .unwrap();
+        let sub_tree = ovc_core::object::Tree {
+            entries: vec![TreeEntry {
+                mode: FileMode::Regular,
+                name: b"pwn.txt".to_vec(),
+                oid: blob_oid,
+            }],
+        };
+        let sub_tree_oid = repo.insert_object(&Object::Tree(sub_tree)).unwrap();
+        let root_tree = ovc_core::object::Tree {
+            entries: vec![TreeEntry {
+                mode: FileMode::Directory,
+                name: b"escape".to_vec(),
+                oid: sub_tree_oid,
+            }],
+        };
+        commit_tree_and_save(&mut repo, root_tree);
+
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let export_dir = dir.path().join("exported");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, export_dir.join("escape")).unwrap();
+
+        let err = export_to_git(&ovc_path, &export_dir, b"pw").err().unwrap();
+        assert!(matches!(err, GitError::CorruptObject(_)));
+        assert!(!outside_dir.join("pwn.txt").exists());
     }
 }
